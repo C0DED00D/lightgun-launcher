@@ -14,10 +14,18 @@ class GameRunner
 
     public event Action? Exited;
 
-    public GameRunner(string root, LauncherConfig cfg, Game game)
+    readonly string? _resumeFrom;
+    volatile bool _saving;
+
+    /// <param name="resumeFrom">Save state to boot instead of the game (needs game.Savestate.ResumeArgs).</param>
+    public GameRunner(string root, LauncherConfig cfg, Game game, string? resumeFrom = null)
     {
         _root = root; _cfg = cfg; _game = game;
+        _resumeFrom = game.Savestate is { ResumeArgs.Length: > 0 } ? resumeFrom : null;
     }
+
+    /// <summary>The save state written when the player quit, or null (no save, or it failed).</summary>
+    public string? SavedState { get; private set; }
 
     /// <summary>Black backdrop for 4:3 games; kept directly below the game window so loader consoles etc. stay hidden.</summary>
     public IntPtr BackdropHandle { get; set; }
@@ -31,6 +39,8 @@ class GameRunner
     {
         var guns = GunDevices.Detect(_cfg.P1Gun, _cfg.P2Gun);
         var vars = TemplateVars(_root, _cfg, guns);
+        vars["{SAVESTATE}"] = _resumeFrom ?? "";
+        if (_resumeFrom != null) Log($"Resume {_game.Id} from {_resumeFrom}");
         Log($"Start {_game.Id}: P1 mouse #{guns.P1MouseIndex} {guns.P1Mouse?.Path}, P2 mouse #{guns.P2MouseIndex} {guns.P2Mouse?.Path}");
         ApplyTemplates(vars);
         StartProcesses(vars);
@@ -123,7 +133,12 @@ class GameRunner
             if (h.DelayMs > 0) Thread.Sleep(h.DelayMs);
         }
 
-        _emu = Launch(_game.Run, vars) ?? throw new InvalidOperationException("Could not start " + _game.Run.Exe);
+        var run = _resumeFrom == null ? _game.Run : new ProcessSpec
+        {
+            Exe = _game.Run.Exe, Args = _game.Savestate!.ResumeArgs, Cwd = _game.Run.Cwd, Hidden = _game.Run.Hidden,
+            Env = _game.Run.Env, Elevate = _game.Run.Elevate,
+        };
+        _emu = Launch(run, vars) ?? throw new InvalidOperationException("Could not start " + _game.Run.Exe);
         _emu.EnableRaisingEvents = true;
         _emu.Exited += (_, _) => OnEmuExited();
 
@@ -509,6 +524,9 @@ class GameRunner
 
     void OnEmuExited()
     {
+        // The emulator may close by itself right after writing the save state; let SaveState() record it first.
+        var sw = Stopwatch.StartNew();
+        while (_saving && sw.ElapsedMilliseconds < (_game.Savestate?.SaveWaitMs ?? 0) + 5000) Thread.Sleep(100);
         // Front-ends (TeknoParrotUi) may close while the game they started keeps running. Then the game is still
         // on: wait for its own process instead of killing it and showing the menu on top of it.
         if (!_stopping && _game.WindowProcess != null && Process.GetProcessesByName(_game.WindowProcess).Length > 0)
@@ -524,15 +542,23 @@ class GameRunner
         Exited?.Invoke();
     }
 
-    /// <summary>Ask the emulator to close (so it can save NVRAM/calibration), then force it.</summary>
-    public void Stop()
+    /// <summary>Ask the emulator to close (so it can save NVRAM/calibration), then force it.
+    /// saveState: first take a save state, for games with Savestate (the player quit).</summary>
+    public void Stop(bool saveState = true)
     {
         if (_stopping) return;
         _stopping = true;
+        if (saveState && _game.Savestate != null && _emu is { HasExited: false }) _saving = true;
         Task.Run(() =>
         {
             try
             {
+                if (_saving)
+                {
+                    try { SaveState(_game.Savestate!); }
+                    catch (Exception ex) { Log("  save state: " + ex.Message); }
+                    finally { _saving = false; }
+                }
                 if (_emu is { HasExited: false })
                 {
                     try { _emu.CloseMainWindow(); } catch { }
@@ -543,6 +569,70 @@ class GameRunner
             catch (Exception ex) { Log("stop: " + ex.Message); }
             CloseHelpers();
         });
+    }
+
+    /// <summary>Press the emulator's save-state shortcut in the game window and wait until the new file is complete
+    /// (the emulator has closed, or the file has stopped growing and nothing has it open any more).</summary>
+    void SaveState(SavestateSpec ss)
+    {
+        var dir = Resolve(ss.Dir);
+        Directory.CreateDirectory(dir);
+        var since = DateTime.UtcNow.AddSeconds(-2);
+        var h = IntPtr.Zero;
+        if (_game.WindowProcess == null) h = FindMainWindow(_emu!.Id);
+        else
+            foreach (var gp in Process.GetProcessesByName(_game.WindowProcess))
+                if ((h = FindMainWindow(gp.Id)) != IntPtr.Zero) break;
+        if (h == IntPtr.Zero) { Log("  save state: no game window; not saved"); return; }
+        Native.ForceForeground(h);
+        Thread.Sleep(300);
+        Log($"  save state: pressing {ss.Keys}");
+        PressCombo(ss.Keys);
+
+        var sw = Stopwatch.StartNew();
+        string? file = null; long lastSize = -1; int stable = 0;
+        while (sw.ElapsedMilliseconds < ss.SaveWaitMs)
+        {
+            Thread.Sleep(500);
+            bool exited = _emu!.HasExited &&
+                          (_game.WindowProcess == null || Process.GetProcessesByName(_game.WindowProcess).Length == 0);
+            var f = new DirectoryInfo(dir).EnumerateFiles(ss.Pattern, SearchOption.AllDirectories)
+                .Where(x => x.LastWriteTimeUtc >= since).OrderByDescending(x => x.LastWriteTimeUtc).FirstOrDefault();
+            if (f == null) { if (exited) break; continue; }
+            file = f.FullName;
+            if (f.Length == lastSize && f.Length > 0) stable++; else stable = 0;
+            lastSize = f.Length;
+            if (exited || (stable >= 3 && !IsFileInUse(file)))
+            {
+                SavedState = file;
+                Log($"  save state: {file} ({f.Length / 1048576.0:0} MB, {sw.Elapsed.TotalSeconds:0.0} s)");
+                return;
+            }
+        }
+        Log(file == null ? "  save state: no new save state file appeared" : $"  save state: {file} still being written after {ss.SaveWaitMs} ms; not used");
+    }
+
+    static bool IsFileInUse(string path)
+    {
+        try { using var _ = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None); return false; }
+        catch (IOException) { return true; }
+        catch { return false; }
+    }
+
+    /// <summary>Press a shortcut like "Ctrl+S" or "Shift+F1" (modifiers down, key tap, modifiers up).</summary>
+    static void PressCombo(string combo)
+    {
+        var parts = combo.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var mods = new List<byte>();
+        foreach (var m in parts[..^1])
+            mods.Add(m.ToLowerInvariant() switch { "ctrl" or "control" => 0x11, "shift" => 0x10, "alt" => 0x12, _ => (byte)Enum.Parse<Keys>(m, true) });
+        byte key = (byte)Enum.Parse<Keys>(parts[^1], true);
+        foreach (var m in mods) { Native.keybd_event(m, (byte)Native.MapVirtualKey(m, 0), 0, UIntPtr.Zero); Thread.Sleep(40); }
+        Native.keybd_event(key, (byte)Native.MapVirtualKey(key, 0), 0, UIntPtr.Zero);
+        Thread.Sleep(120);
+        Native.keybd_event(key, (byte)Native.MapVirtualKey(key, 0), 2, UIntPtr.Zero);
+        Thread.Sleep(40);
+        for (int i = mods.Count - 1; i >= 0; i--) Native.keybd_event(mods[i], (byte)Native.MapVirtualKey(mods[i], 0), 2, UIntPtr.Zero);
     }
 
     void CloseHelpers()

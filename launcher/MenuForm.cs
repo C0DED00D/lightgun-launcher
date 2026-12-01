@@ -31,6 +31,31 @@ class MenuForm : Form
 
     static void SendTriggerKey(byte vk, bool down) =>
         Native.keybd_event(vk, (byte)Native.MapVirtualKey(vk, 0), down ? 0u : 2u, UIntPtr.Zero);
+
+    // ---- Foot pedal (LauncherConfig.Pedal) the other way round, for Game.PedalInvertKey (TC4) ----
+    /// <summary>Set by the launcher while a game with Game.PedalInvertKey runs: the key held while the pedal is up.</summary>
+    public static volatile byte PedalInvertKey;
+    readonly HashSet<IntPtr> _pedalHandles = new();
+    static bool _pedalDown, _pedalArmed, _pedalHoldSent;
+    readonly System.Windows.Forms.Timer _pedalRepeat = new() { Interval = 250 };
+
+    /// <summary>Called when a game with PedalInvertKey starts or ends: forget the pedal state, release the key.</summary>
+    public static void ResetPedal()
+    {
+        if (_pedalHoldSent && PedalInvertKey != 0) SendTriggerKey(PedalInvertKey, false);
+        _pedalHoldSent = _pedalDown = _pedalArmed = false;
+    }
+
+    /// <summary>Hold the key while the pedal is plugged in, up, and has been pressed at least once this game.</summary>
+    void UpdatePedalHold(string why)
+    {
+        byte key = PedalInvertKey;
+        bool want = key != 0 && _pedalArmed && !_pedalDown && _pedalHandles.Count > 0;
+        if (want == _pedalHoldSent) return;
+        if (key != 0) SendTriggerKey(key, want);
+        _pedalHoldSent = want;
+        GameRunner.Log($"pedal: {(want ? "holding" : "released")} {(Keys)key} ({why})");
+    }
     readonly System.Windows.Forms.Timer _frame = new() { Interval = 16 };
     Point _mousePos;
     DateTime _mouseSeen = DateTime.MinValue;
@@ -42,7 +67,12 @@ class MenuForm : Form
     static readonly Color Accent = Color.FromArgb(230, 60, 60);
     static readonly Color[] GunColors = { Color.White, Color.FromArgb(255, 70, 70), Color.FromArgb(70, 150, 255) };
 
-    public event Action<Game>? GameChosen;
+    /// <summary>Game chosen; the second argument is the save state to resume from, or null for a new game.</summary>
+    public event Action<Game, string?>? GameChosen;
+
+    /// <summary>Set by the launcher: the save state a game can resume from, or null.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Func<Game, string?>? SavedStateFor { get; set; }
     public event Action<string>? ExitChosen; // argument: why (for launcher.log)
     public event Action? RecoilToggled;
 
@@ -87,9 +117,13 @@ class MenuForm : Form
         var dev = new[]
         {
             new Native.RAWINPUTDEVICE { usUsagePage = 1, usUsage = 2, dwFlags = Native.RIDEV_INPUTSINK | Native.RIDEV_DEVNOTIFY, hwndTarget = Handle },
-            new Native.RAWINPUTDEVICE { usUsagePage = 1, usUsage = 6, dwFlags = Native.RIDEV_INPUTSINK, hwndTarget = Handle },
+            new Native.RAWINPUTDEVICE { usUsagePage = 1, usUsage = 6, dwFlags = Native.RIDEV_INPUTSINK | Native.RIDEV_DEVNOTIFY, hwndTarget = Handle },
         };
         Native.RegisterRawInputDevices(dev, (uint)dev.Length, (uint)Marshal.SizeOf<Native.RAWINPUTDEVICE>());
+        // While the pedal key is held, press it again every 250 ms like a real key's auto-repeat, so the emulator
+        // keeps seeing it held even if it dropped the key state (e.g. on a focus change).
+        _pedalRepeat.Tick += (_, _) => { if (_pedalHoldSent && PedalInvertKey is byte k and not 0) SendTriggerKey(k, true); };
+        _pedalRepeat.Start();
     }
 
     readonly Dictionary<IntPtr, int> _gunKeyboardByHandle = new(); // raw keyboard handle -> 1 or 2
@@ -105,6 +139,18 @@ class MenuForm : Form
         {
             if (d.Path.Contains(_cfg.P1Gun, StringComparison.OrdinalIgnoreCase)) _gunKeyboardByHandle[d.Handle] = 1;
             else if (d.Path.Contains(_cfg.P2Gun, StringComparison.OrdinalIgnoreCase)) _gunKeyboardByHandle[d.Handle] = 2;
+        }
+        // Foot pedal: plugged in or out. Unplugged = release the held key; the gun buttons work as usual.
+        bool hadPedal = _pedalHandles.Count > 0;
+        _pedalHandles.Clear();
+        if (!string.IsNullOrWhiteSpace(_cfg.Pedal))
+            foreach (var d in RawDevices.List().Where(d => d.Type == Native.RIM_TYPEKEYBOARD && d.Path.Contains(_cfg.Pedal, StringComparison.OrdinalIgnoreCase)))
+                _pedalHandles.Add(d.Handle);
+        if (hadPedal != _pedalHandles.Count > 0)
+        {
+            GameRunner.Log($"pedal {(_pedalHandles.Count > 0 ? "plugged in" : "not plugged in")}");
+            if (_pedalHandles.Count == 0) { _pedalDown = false; _pedalArmed = false; }
+            UpdatePedalHold("pedal plugged/unplugged");
         }
     }
 
@@ -237,6 +283,17 @@ class MenuForm : Form
                 if (_gunKeyboardByHandle.TryGetValue(header.hDevice, out int kg) && (flags & 1) == 0)
                     Session.Write($"gun {kg} raw key vk=0x{vk:X2} make=0x{make:X2} flags=0x{flags:X}");
                 CheckGunKey(header.hDevice, vk, flags);
+                if (_pedalHandles.Contains(header.hDevice))
+                {
+                    bool down = (flags & 1) == 0; // RI_KEY_BREAK = key up; held keys repeat their down
+                    if (down != _pedalDown)
+                    {
+                        _pedalDown = down;
+                        Session.Write($"pedal {(down ? "down" : "up")}");
+                        if (down && !_pedalArmed && PedalInvertKey != 0) { _pedalArmed = true; GameRunner.Log("pedal: first press, inverted pedal on"); }
+                        UpdatePedalHold(down ? "pedal down" : "pedal up");
+                    }
+                }
                 return;
             }
             if (header.dwType != Native.RIM_TYPEMOUSE) return;
@@ -381,10 +438,72 @@ class MenuForm : Form
         if ((now - _mouseSeen).TotalSeconds < 30) DrawReticle(g, _mousePos, GunColors[0], unit * 0.8f);
     }
 
+    // ---- Resume / New game page ----
+    // Shown when a shot game has a save state from the last quit.
+    Game? _choiceGame;
+    string? _choiceState;
+
+    (Rectangle resume, Rectangle fresh, Rectangle back) ChoiceRects()
+    {
+        int w = (int)(Width * 0.3f), h = (int)(Height * 0.3f), gap = (int)(Width * 0.05f);
+        int x = (Width - 2 * w - gap) / 2, y = (int)(Height * 0.36f);
+        int bw = (int)(Height * 0.22f), bh = (int)(Height * 0.1f), m = (int)(Height * 0.07f);
+        return (new Rectangle(x, y, w, h), new Rectangle(x + w + gap, y, w, h), new Rectangle(Width - m - bw, Height - m - bh, bw, bh));
+    }
+
+    void PaintChoice(Graphics g)
+    {
+        float unit = Height / 100f;
+        using (var bg = new LinearGradientBrush(ClientRectangle, Bg1, Bg2, 60f)) g.FillRectangle(bg, ClientRectangle);
+        using var title = new Font("Segoe UI", unit * 5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var big = new Font("Segoe UI", unit * 6f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var body = new Font("Segoe UI", unit * 2.4f, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var dim = new SolidBrush(Color.FromArgb(185, 190, 205));
+        var ts = g.MeasureString(_choiceGame!.Title, title);
+        g.DrawString(_choiceGame.Title, title, Brushes.White, (Width - ts.Width) / 2, Height * 0.12f);
+        string when = "";
+        try { when = "Saved " + File.GetLastWriteTime(_choiceState!).ToString("ddd d MMM, HH:mm"); } catch { }
+        var ws = g.MeasureString(when, body);
+        g.DrawString(when, body, dim, (Width - ws.Width) / 2, Height * 0.12f + ts.Height * 1.1f);
+
+        var (resume, fresh, back) = ChoiceRects();
+        var pointers = Pointers().ToList();
+        foreach (var (r, label, sub) in new[] { (resume, "RESUME", "carry on where you quit"), (fresh, "NEW GAME", "start from the beginning"), (back, "BACK", "") })
+        {
+            bool hot = pointers.Any(p => r.Contains(Point.Round(p)));
+            using (var path = Rounded(r, unit * 1.2f))
+            {
+                using (var b = new SolidBrush(hot ? Color.FromArgb(70, 30, 36) : Color.FromArgb(34, 36, 48))) g.FillPath(b, path);
+                using (var pn = new Pen(hot ? Accent : Color.FromArgb(60, 64, 80), hot ? unit * 0.35f : unit * 0.12f)) g.DrawPath(pn, path);
+            }
+            var f = sub.Length > 0 ? big : title;
+            var ls = g.MeasureString(label, f);
+            var ss = sub.Length > 0 ? g.MeasureString(sub, body) : SizeF.Empty;
+            float y0 = r.Y + (r.Height - ls.Height - ss.Height) / 2;
+            g.DrawString(label, f, Brushes.White, r.X + (r.Width - ls.Width) / 2, y0);
+            if (sub.Length > 0) g.DrawString(sub, body, dim, r.X + (r.Width - ss.Width) / 2, y0 + ls.Height);
+        }
+        var now = DateTime.UtcNow;
+        for (int i = 1; i <= 2; i++)
+            if (_gunPos[i] is PointF p && (now - _gunSeen[i]).TotalSeconds < 30) DrawReticle(g, p, GunColors[i], unit);
+        if ((now - _mouseSeen).TotalSeconds < 30) DrawReticle(g, _mousePos, GunColors[0], unit * 0.8f);
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
+        if (_choiceGame != null)
+        {
+            var (resume, fresh, back) = ChoiceRects();
+            var game = _choiceGame;
+            string? state = null;
+            if (resume.Contains(e.Location)) state = _choiceState;
+            else if (!fresh.Contains(e.Location)) { if (back.Contains(e.Location)) { _choiceGame = null; _dirty = true; } return; }
+            _choiceGame = null; _dirty = true;
+            GameChosen?.Invoke(game, state);
+            return;
+        }
         if (_calibrating)
         {
             // Only DONE reacts; every other shot (the calibration shot at the centre) is ignored.
@@ -406,7 +525,8 @@ class MenuForm : Form
             if (kind == "calibrate") { OpenCalibration(); return; }
             if (game == null) return;
             if (game.MissingReason != null) { SetStatus($"{game.Title}: {game.MissingReason}"); return; }
-            GameChosen?.Invoke(game);
+            if (SavedStateFor?.Invoke(game) is string saved) { _choiceGame = game; _choiceState = saved; SetStatus(""); return; }
+            GameChosen?.Invoke(game, null);
             return;
         }
     }
@@ -431,6 +551,7 @@ class MenuForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
         if (_calibrating) { PaintCalibration(g); return; }
+        if (_choiceGame != null) { PaintChoice(g); return; }
         using (var bg = new LinearGradientBrush(ClientRectangle, Bg1, Bg2, 60f))
             g.FillRectangle(bg, ClientRectangle);
 
@@ -531,8 +652,8 @@ class MenuForm : Form
                 .Where(s => !string.IsNullOrEmpty(s)));
             using (var sb = new SolidBrush(Color.FromArgb(140, 145, 165)))
                 g.DrawString(info, sFont, sb, new RectangleF(inner.X, y, inner.Width, unit * 4.5f), band.Height > 0 ? oneLine : null);
-            // Only problems get an extra line (e.g. a missing file).
-            var note = missing ? game.MissingReason : null;
+            // Only problems (e.g. a missing file) and saved games get an extra line.
+            var note = missing ? game.MissingReason : SavedStateFor?.Invoke(game) != null ? "Saved game: resume or start new" : null;
             if (!string.IsNullOrEmpty(note))
             {
                 using var nb = new SolidBrush(missing ? Color.FromArgb(255, 170, 70) : Color.FromArgb(120, 190, 140));

@@ -102,7 +102,7 @@ class LauncherContext : ApplicationContext
 
         _border = new BorderForm(cfg.BorderPercent);
         _quit = new QuitForm();
-        _menu = new MenuForm(cfg, root) { RecoilOn = _settings.Recoil };
+        _menu = new MenuForm(cfg, root) { RecoilOn = _settings.Recoil, SavedStateFor = SavedStateFor };
         _menu.RecoilToggled += ToggleRecoil;
         _menu.GameChosen += Launch;
         _menu.ExitChosen += reason => { ExitReason ??= reason; ExitThread(); };
@@ -319,9 +319,13 @@ class LauncherContext : ApplicationContext
     Game? _missingGunWarned;
     DateTime _missingGunWarnedAt;
 
-    void Launch(Game game) => Launch(game, force: false);
+    /// <summary>The save state the game can resume from (the last quit's), if its file is still there.</summary>
+    string? SavedStateFor(Game game) =>
+        game.Savestate != null && _settings.Savestates.TryGetValue(game.Id, out var p) && File.Exists(p) ? p : null;
 
-    void Launch(Game game, bool force)
+    void Launch(Game game, string? resumeFrom) => Launch(game, force: false, resumeFrom);
+
+    void Launch(Game game, bool force, string? resumeFrom = null)
     {
         if (_runner?.IsRunning == true || _restartingSinden) return;
         var guns = GunDevices.Detect(_cfg.P1Gun, _cfg.P2Gun);
@@ -339,10 +343,10 @@ class LauncherContext : ApplicationContext
         _missingGunWarned = null;
         try
         {
-            _menu.SetStatus("Starting " + game.Title + "…");
+            _menu.SetStatus((resumeFrom != null ? "Resuming " : "Starting ") + game.Title + "…");
             _menu.Refresh();
-            var runner = new GameRunner(_root, _cfg, game) { BackdropHandle = _backdrop.Handle };
-            runner.Exited += () => _menu.BeginInvoke(GameEnded);
+            var runner = new GameRunner(_root, _cfg, game, resumeFrom) { BackdropHandle = _backdrop.Handle };
+            runner.Exited += () => _menu.BeginInvoke(() => GameEnded(runner));
             _runner = runner;
             if (game.Aspect != null)
             {
@@ -354,6 +358,9 @@ class LauncherContext : ApplicationContext
             }
             Session.Start(_root, _cfg, game);
             MenuForm.TriggerKeys = TriggerKeyMap(game);
+            MenuForm.ResetPedal();
+            MenuForm.PedalInvertKey = game.PedalInvertKey != null && Enum.TryParse<Keys>(game.PedalInvertKey, true, out var pk) ? (byte)pk : (byte)0;
+            if (MenuForm.PedalInvertKey != 0) GameRunner.Log($"  pedal inverted: {(Keys)MenuForm.PedalInvertKey} held while the pedal is up (after its first press)");
             runner.Start();
             _menu.Hide();
             _border.SetArea(game.BorderArea != null ? GameRunner.TargetRect(game.BorderArea) : null);
@@ -380,10 +387,17 @@ class LauncherContext : ApplicationContext
         return map;
     }
 
-    void GameEnded()
+    void GameEnded(GameRunner runner)
     {
+        if (runner.SavedState is string saved)
+        {
+            _settings.Savestates[runner.Game.Id] = saved;
+            _settings.Save(_settingsPath);
+        }
         MenuForm.ReleaseTriggerKeys();
         MenuForm.TriggerKeys = null;
+        MenuForm.ResetPedal();
+        MenuForm.PedalInvertKey = 0;
         Task.Run(() => Session.End("game ended"));   // copies logs; keep the menu responsive
         _runner = null;
         _quitHeldSince = null;
@@ -530,7 +544,7 @@ class LauncherContext : ApplicationContext
         _tick.Stop();
         if (_hook != IntPtr.Zero) Native.UnhookWindowsHookEx(_hook);
         Session.EndReason("launcher closed (" + (ExitReason ?? "unknown") + ")");
-        _runner?.Stop();
+        _runner?.Stop(saveState: false);
         Session.End("launcher closed");
         if (_startedSinden) CloseSinden(_sinden);
         Native.RestoreSystemCursors();

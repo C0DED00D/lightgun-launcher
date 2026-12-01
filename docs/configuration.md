@@ -97,6 +97,23 @@ captures at once starve each other.
 Key names are .NET `Keys` names: `D1`…`D9` for the number row, `F1`…`F24`, `Space`, `Return`, `Escape`, `Up`,
 `Down`, `Left`, `Right`, `NumPad0`…, letters `A`…`Z`.
 
+### Save states
+
+`savestate` takes a save state when the player quits (hold the quit button). The next time that game's tile is shot,
+the menu offers **Resume** (boot the save state) or **New game**. Closing the launcher itself doesn't save.
+
+| Option | Meaning |
+|---|---|
+| `dir` | Folder the emulator writes save states into (subfolders count). The newest new file there is the save |
+| `pattern` | Save state file name pattern. Default `*.SAVESTAT` (RPCS3) |
+| `keys` | The emulator's save-state shortcut, pressed in the game window, e.g. `"Ctrl+S"` |
+| `resumeArgs` | Emulator arguments used instead of `run.args` to resume; `{SAVESTATE}` = the save state's full path |
+| `saveWaitMs` | How long to wait for the save to finish before closing the emulator anyway. Default 30000 |
+
+The launcher waits until the emulator has closed, or until the file stops growing and nothing has it open. For RPCS3,
+turn on `Suspend Emulation Savestate Mode` in the game's config: Ctrl+S then saves and stops, and the save state is
+used up when it's resumed.
+
 ## Placeholders
 
 Filled into template files (contents and `from`/`to` paths), `run`/`helpers` `exe` and `args`, and
@@ -114,11 +131,12 @@ Filled into template files (contents and `from`/`to` paths), `run`/`helpers` `ex
 | `{P1MOUSE}`, `{P2MOUSE}` | 1-based mouse numbers as Supermodel counts them (reverse device order, remote-desktop mice skipped) |
 | `{SCREEN_W}`, `{SCREEN_H}`, `{SCREEN_H_1}` | Primary screen size; `_1` = height minus one |
 | `{W43}`, `{H43}` | Largest 4:3 area on the screen |
+| `{SAVESTATE}` | Save state being resumed (empty for a new game); see `savestate.resumeArgs` |
 
 ## Files the launcher writes
 
 - `app\launcher.log`: everything, including every gun button press with aim position.
 - `app\sessions\`: session recordings.
-- `config\settings.json`: menu choices (recoil).
+- `config\settings.json`: menu choices (recoil) and each game's last save state.
 - Every template `to` file, at each launch.
 - `sindenConfig`: `sindenSettings` and recoil.

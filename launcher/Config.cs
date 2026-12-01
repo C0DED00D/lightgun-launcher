@@ -32,6 +32,9 @@ class LauncherConfig
     /// other way round), the launcher logs it and warns in the menu. Key = Windows key name, value = player (1 or 2).
     /// </summary>
     public Dictionary<string, int> PlayerKeys { get; set; } = new();
+    /// <summary>Text that identifies the USB foot pedal (player 1's cover pedal, a keyboard) in its raw-input device
+    /// path, e.g. "VID_3553&amp;PID_B001". Null/empty = no pedal. Used for games with Game.PedalInvertKey.</summary>
+    public string? Pedal { get; set; }
     /// <summary>Screen capture helper (tools\dupshot) used for session screenshots and frame-rate checks.</summary>
     public string ScreenCaptureTool { get; set; } = "tools\\bin\\dupshot\\dupshot.exe";
     public MenuSettings Menu { get; set; } = new();
@@ -111,6 +114,20 @@ class TemplateSpec
     public bool Binary { get; set; }
 }
 
+/// <summary>Emulator save state taken when the player quits (see docs\configuration.md, "Save states").</summary>
+class SavestateSpec
+{
+    /// <summary>Folder (relative to the launcher root) the emulator writes its save states into. Subfolders count.</summary>
+    public string Dir { get; set; } = "";
+    public string Pattern { get; set; } = "*.SAVESTAT";
+    /// <summary>The emulator's "save state" shortcut, pressed in the game window on quit, e.g. "Ctrl+S".</summary>
+    public string Keys { get; set; } = "Ctrl+S";
+    /// <summary>Emulator arguments used instead of run.args when resuming; {SAVESTATE} is the save state's full path.</summary>
+    public string ResumeArgs { get; set; } = "";
+    /// <summary>How long to wait for the save state to be written before closing the emulator anyway.</summary>
+    public int SaveWaitMs { get; set; } = 30000;
+}
+
 class Game
 {
     public string Id { get; set; } = "";
@@ -181,6 +198,11 @@ class Game
     /// <summary>Gun trigger as a key: {"1": "F7", "2": "F6"} = while this game runs, the launcher presses/releases that
     /// key with each gun's trigger (left click). For emulators that ignore the gun's mouse button but take keys.</summary>
     public Dictionary<string, string>? TriggerKeys { get; set; }
+    /// <summary>Foot pedal the other way round, for games whose cover button means "hide while held" (TC4): while this
+    /// game runs and the pedal (LauncherConfig.Pedal) is plugged in, the launcher holds this key (e.g. "F13") whenever
+    /// the pedal is up, so holding the pedal comes out of cover like the arcade. It starts with the first pedal press,
+    /// so boot and calibration screens never see the key. Null = off.</summary>
+    public string? PedalInvertKey { get; set; }
     /// <summary>Gun keys the launcher swallows and sends again as software key presses (e.g. "D1"). For front-ends
     /// that bind "a key from software" rather than a specific keyboard device (TeknoParrot DevicePath "null").</summary>
     public List<string> RelayKeys { get; set; } = new();
@@ -191,6 +213,8 @@ class Game
     public List<string> DeleteBeforeLaunch { get; set; } = new();
     /// <summary>Extra emulator log files for this game, copied into its session recording.</summary>
     public List<string> Logs { get; set; } = new();
+    /// <summary>Save state on quit, and a Resume / New game choice in the menu when one exists. Null = off.</summary>
+    public SavestateSpec? Savestate { get; set; }
 
     [JsonIgnore] public string? MissingReason { get; set; }
 }
@@ -199,6 +223,8 @@ class Game
 class UserSettings
 {
     public bool Recoil { get; set; }
+    /// <summary>Game id -> full path of the save state taken when that game was last quit.</summary>
+    public Dictionary<string, string> Savestates { get; set; } = new();
 
     public static UserSettings Load(string path)
     {
